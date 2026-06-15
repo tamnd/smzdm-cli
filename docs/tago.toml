@@ -1,0 +1,10 @@
+title       = "smzdm"
+baseURL     = "https://smzdm-cli.tamnd.com/"
+description = "A command line for SMZDM deals."
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/smzdm-cli"
