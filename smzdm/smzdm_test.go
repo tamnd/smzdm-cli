@@ -1,144 +1,295 @@
-package smzdm
+package smzdm_test
 
 import (
 	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
+
+	"github.com/tamnd/smzdm-cli/smzdm"
 )
 
-func TestGet(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("User-Agent") == "" {
-			t.Error("request carried no User-Agent")
-		}
-		_, _ = w.Write([]byte("ok"))
-	}))
-	defer srv.Close()
+// newTestClient starts an httptest server with mux and returns a rate-free
+// client pointed at it, plus a cleanup function.
+func newTestClient(t *testing.T, mux *http.ServeMux) (*smzdm.Client, func()) {
+	t.Helper()
+	srv := httptest.NewServer(mux)
+	cfg := smzdm.DefaultConfig()
+	cfg.Rate = 0
+	cfg.Retries = 0
+	c := smzdm.NewClientFromConfig(cfg)
+	c.SetBaseURLs(srv.URL, srv.URL)
+	return c, srv.Close
+}
 
-	c := NewClient()
-	c.Rate = 0
+// --- HotDeals ---
 
-	body, err := c.Get(context.Background(), srv.URL)
+func TestHotDealsRSS(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/feed/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>什么值得买</title>
+    <item>
+      <title>AirPods Pro 2 降至599元</title>
+      <link>https://www.smzdm.com/p/12345678/</link>
+      <description>限时优惠，需要使用优惠券</description>
+      <pubDate>Mon, 16 Jun 2026 09:00:00 +0800</pubDate>
+      <author>bargain_hunter</author>
+    </item>
+    <item>
+      <title>小米 15 Ultra 限时优惠</title>
+      <link>https://www.smzdm.com/p/87654321/</link>
+      <description>领券直减200元</description>
+      <pubDate>Mon, 16 Jun 2026 08:30:00 +0800</pubDate>
+      <author>tech_shopper</author>
+    </item>
+  </channel>
+</rss>`))
+	})
+
+	c, close := newTestClient(t, mux)
+	defer close()
+
+	deals, err := c.HotDeals(context.Background(), 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(body) != "ok" {
-		t.Errorf("body = %q, want %q", body, "ok")
+	if len(deals) != 2 {
+		t.Fatalf("got %d deals, want 2", len(deals))
+	}
+
+	d := deals[0]
+	if d.ID != "12345678" {
+		t.Errorf("deals[0].ID = %q, want 12345678", d.ID)
+	}
+	if d.Title != "AirPods Pro 2 降至599元" {
+		t.Errorf("deals[0].Title = %q, unexpected", d.Title)
+	}
+	if d.URL != "https://www.smzdm.com/p/12345678/" {
+		t.Errorf("deals[0].URL = %q, unexpected", d.URL)
+	}
+	if d.Source != "bargain_hunter" {
+		t.Errorf("deals[0].Source = %q, want bargain_hunter", d.Source)
+	}
+	if d.PublishedAt == "" {
+		t.Error("deals[0].PublishedAt is empty, want RFC3339 string")
 	}
 }
 
-func TestGetRetriesOn503(t *testing.T) {
-	var hits int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits++
-		if hits < 3 {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		_, _ = w.Write([]byte("recovered"))
-	}))
-	defer srv.Close()
+func TestHotDealsLimit(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/feed/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <item><title>Deal 1</title><link>https://www.smzdm.com/p/11111111/</link></item>
+    <item><title>Deal 2</title><link>https://www.smzdm.com/p/22222222/</link></item>
+    <item><title>Deal 3</title><link>https://www.smzdm.com/p/33333333/</link></item>
+  </channel>
+</rss>`))
+	})
 
-	c := NewClient()
-	c.Rate = 0
-	c.Retries = 5
+	c, close := newTestClient(t, mux)
+	defer close()
 
-	start := time.Now()
-	body, err := c.Get(context.Background(), srv.URL)
+	deals, err := c.HotDeals(context.Background(), 2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(body) != "recovered" {
-		t.Errorf("body = %q after retries", body)
-	}
-	if hits != 3 {
-		t.Errorf("server saw %d hits, want 3", hits)
-	}
-	if time.Since(start) < 500*time.Millisecond {
-		t.Error("retries did not back off")
+	if len(deals) != 2 {
+		t.Fatalf("got %d deals, want 2", len(deals))
 	}
 }
 
-// sampleSearchHTML is a representative slice of a SMZDM search results page.
-const sampleSearchHTML = `<!DOCTYPE html>
-<html>
-<body>
-<div class="feed-row-wide">
-  <h5 class="feed-block-title">
-    <a href="https://www.smzdm.com/p/12345678/" class="feed-link">iPhone 15 Pro 优惠活动 限时特卖</a>
-  </h5>
-  <span class="feed-block-price">￥5999</span>
-</div>
-<div class="feed-row-wide">
-  <h5 class="feed-block-title">
-    <a href="https://www.smzdm.com/p/87654321/" class="feed-link">MacBook Air M3 官方补贴优惠</a>
-  </h5>
-  <span class="feed-block-price">￥8499</span>
-</div>
-</body>
-</html>`
+func TestHotDealsEmpty(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/feed/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>什么值得买</title></channel></rss>`))
+	})
 
-func TestParseDeals(t *testing.T) {
-	deals := parseDeals([]byte(sampleSearchHTML), 0)
-	if len(deals) == 0 {
-		t.Fatal("expected at least one deal, got none")
-	}
-	found := false
-	for _, d := range deals {
-		if d.ID == "12345678" {
-			found = true
-			if d.URL != "https://www.smzdm.com/p/12345678/" {
-				t.Errorf("URL = %q, want full URL", d.URL)
-			}
-			if d.Title == "" {
-				t.Error("Title should not be empty")
-			}
-		}
-	}
-	if !found {
-		t.Errorf("did not find deal 12345678 in %d deals: %+v", len(deals), deals)
-	}
-}
+	c, close := newTestClient(t, mux)
+	defer close()
 
-func TestParseDealsDedupe(t *testing.T) {
-	doubled := sampleSearchHTML + sampleSearchHTML
-	deals := parseDeals([]byte(doubled), 0)
-	seen := map[string]int{}
-	for _, d := range deals {
-		seen[d.ID]++
-	}
-	for id, count := range seen {
-		if count > 1 {
-			t.Errorf("deal %s appeared %d times, want 1", id, count)
-		}
-	}
-}
-
-func TestParseDealsLimit(t *testing.T) {
-	deals := parseDeals([]byte(sampleSearchHTML), 1)
-	if len(deals) != 1 {
-		t.Errorf("got %d deals with limit=1, want 1", len(deals))
-	}
-}
-
-func TestSearchViaHTTPTest(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write([]byte(sampleSearchHTML))
-	}))
-	defer srv.Close()
-
-	c := NewClient()
-	c.Rate = 0
-
-	body, err := c.Get(context.Background(), srv.URL+"?c=home&s=iphone")
+	deals, err := c.HotDeals(context.Background(), 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	deals := parseDeals(body, 0)
-	if len(deals) == 0 {
-		t.Fatal("expected deals from sample HTML")
+	if len(deals) != 0 {
+		t.Errorf("got %d deals, want 0", len(deals))
+	}
+}
+
+func TestHotDealsWAF202(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/feed/", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`<!DOCTYPE html><html><head><script src="/probe.js"></script></head><body></body></html>`))
+	})
+
+	c, close := newTestClient(t, mux)
+	defer close()
+
+	_, err := c.HotDeals(context.Background(), 10)
+	if err == nil {
+		t.Fatal("expected ErrWAF, got nil")
+	}
+	if err != smzdm.ErrWAF {
+		t.Errorf("err = %v, want ErrWAF", err)
+	}
+}
+
+func TestHotDealsServerError(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/feed/", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+
+	c, close := newTestClient(t, mux)
+	defer close()
+
+	_, err := c.HotDeals(context.Background(), 10)
+	if err == nil {
+		t.Fatal("expected error on 500, got nil")
+	}
+}
+
+func TestHotDealsContextCancelled(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/feed/", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`<rss></rss>`))
+	})
+
+	c, close := newTestClient(t, mux)
+	defer close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := c.HotDeals(ctx, 10)
+	if err == nil {
+		t.Fatal("expected error with cancelled context, got nil")
+	}
+}
+
+// --- SearchDeals ---
+
+func TestSearchDealsJSONP(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ajax/suggestion/suggestion_jsonp", func(w http.ResponseWriter, r *http.Request) {
+		kw := r.URL.Query().Get("keyword")
+		if kw == "" {
+			t.Error("missing keyword parameter")
+		}
+		w.Header().Set("Content-Type", "text/javascript")
+		_, _ = w.Write([]byte(`cb({"data":["AirPods Pro","iPhone 15 Pro","MacBook Air M3"],"other":[]})`))
+	})
+
+	c, close := newTestClient(t, mux)
+	defer close()
+
+	deals, err := c.SearchDeals(context.Background(), "airpods", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deals) != 3 {
+		t.Fatalf("got %d deals, want 3", len(deals))
+	}
+	if deals[0].Title != "AirPods Pro" {
+		t.Errorf("deals[0].Title = %q, want AirPods Pro", deals[0].Title)
+	}
+	if deals[1].Title != "iPhone 15 Pro" {
+		t.Errorf("deals[1].Title = %q, want iPhone 15 Pro", deals[1].Title)
+	}
+}
+
+func TestSearchDealsLimit(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ajax/suggestion/suggestion_jsonp", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`cb({"data":["A","B","C","D","E"],"other":[]})`))
+	})
+
+	c, close := newTestClient(t, mux)
+	defer close()
+
+	deals, err := c.SearchDeals(context.Background(), "test", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deals) != 2 {
+		t.Fatalf("got %d deals, want 2", len(deals))
+	}
+}
+
+func TestSearchDealsEmpty(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ajax/suggestion/suggestion_jsonp", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`cb({"data":[],"other":[]})`))
+	})
+
+	c, close := newTestClient(t, mux)
+	defer close()
+
+	deals, err := c.SearchDeals(context.Background(), "xyznotexist", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deals) != 0 {
+		t.Errorf("got %d deals, want 0", len(deals))
+	}
+}
+
+func TestSearchDealsWithOther(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ajax/suggestion/suggestion_jsonp", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`cb({"data":["AirPods Pro"],"other":["AirPods Max","AirPods 3"]})`))
+	})
+
+	c, close := newTestClient(t, mux)
+	defer close()
+
+	deals, err := c.SearchDeals(context.Background(), "airpods", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// data (1) + other (2) = 3 total
+	if len(deals) != 3 {
+		t.Fatalf("got %d deals, want 3 (1 data + 2 other)", len(deals))
+	}
+}
+
+func TestSearchDealsMalformedJSONP(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ajax/suggestion/suggestion_jsonp", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`cb(not-valid-json)`))
+	})
+
+	c, close := newTestClient(t, mux)
+	defer close()
+
+	_, err := c.SearchDeals(context.Background(), "test", 10)
+	if err == nil {
+		t.Fatal("expected parse error, got nil")
+	}
+}
+
+func TestSearchDealsWAF(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ajax/suggestion/suggestion_jsonp", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`<!DOCTYPE html><script src="/probe.js"></script>`))
+	})
+
+	c, close := newTestClient(t, mux)
+	defer close()
+
+	_, err := c.SearchDeals(context.Background(), "test", 10)
+	if err != smzdm.ErrWAF {
+		t.Errorf("err = %v, want ErrWAF", err)
 	}
 }
